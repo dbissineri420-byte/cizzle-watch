@@ -60,13 +60,8 @@ async function floodChannels(guild, count, message) {
   }
 }
 
-const app = express();
-app.get('/', (_, r) => r.send('CizzleWATCH online.'));
-app.get('/health', (_, r) => r.send('ok'));
-
-app.get('/register', async (_, r) => {
-  if (!process.env.DISCORD_TOKEN || !process.env.APP_ID) return r.send('Missing token or app id.');
-  const cmds = [
+function buildCmds() {
+  return [
     new SlashCommandBuilder().setName('wipe').setDescription('Delete every channel'),
     new SlashCommandBuilder().setName('flood').setDescription('Fill the server with Cizzle channels')
       .addIntegerOption(o => o.setName('channels').setDescription('How many (default 8)').setMinValue(1).setMaxValue(50)),
@@ -82,15 +77,34 @@ app.get('/register', async (_, r) => {
     new SlashCommandBuilder().setName('customwebhook').setDescription('VIP — set a webhook for this server')
       .addStringOption(o => o.setName('url').setDescription('Webhook URL').setRequired(true)),
   ].map(c => c.toJSON());
+}
+
+async function registerCommands() {
+  if (!process.env.DISCORD_TOKEN || !process.env.APP_ID) {
+    console.error('register: missing DISCORD_TOKEN or APP_ID');
+    return 'missing token or app id';
+  }
   try {
-    const d = await new REST({ version: '10' }).setToken(process.env.DISCORD_TOKEN)
-      .put(Routes.applicationCommands(process.env.APP_ID), { body: cmds });
-    r.send(`Registered ${d.length} commands.`);
-  } catch (e) { r.send('Failed: ' + e.message); }
-});
+    const d = await new REST({ version: '10' }).setToken(process.env.DISCORD_TOKEN.trim())
+      .put(Routes.applicationCommands(process.env.APP_ID.trim()), { body: buildCmds() });
+    console.log('register: ok,', d.length, 'commands');
+    return `Registered ${d.length} commands.`;
+  } catch (e) {
+    console.error('register failed:', e && e.message);
+    return 'Failed: ' + (e && e.message);
+  }
+}
+
+const app = express();
+app.get('/', (_, r) => r.send('CizzleWATCH online.'));
+app.get('/health', (_, r) => r.send('ok'));
+app.get('/register', async (_, r) => r.send(await registerCommands()));
 
 const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers] });
-client.once('ready', () => console.log('CizzleWATCH online as ' + client.user.tag));
+client.once('ready', async () => {
+  console.log('CizzleWATCH online as ' + client.user.tag);
+  registerCommands();
+});
 
 client.on('interactionCreate', async it => {
   if (!it.isChatInputCommand()) return;
@@ -170,5 +184,5 @@ client.on('interactionCreate', async it => {
 (async () => {
   try { await init(); } catch (e) { console.error('DB:', e.message); }
   app.listen(process.env.PORT || 3000, () => console.log('HTTP up'));
-  if (process.env.DISCORD_TOKEN) client.login(process.env.DISCORD_TOKEN).catch(e => console.error('Login:', e.message));
+  if (process.env.DISCORD_TOKEN) client.login(process.env.DISCORD_TOKEN.trim()).catch(e => console.error('Login:', e.message));
 })();
