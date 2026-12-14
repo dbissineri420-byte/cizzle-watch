@@ -1,4 +1,5 @@
 require('dotenv').config();
+require('dns').setDefaultResultOrder('ipv4first');
 const express = require('express');
 const { Pool } = require('pg');
 const { Client, GatewayIntentBits, EmbedBuilder, REST, Routes, SlashCommandBuilder,
@@ -39,6 +40,7 @@ function diag() {
     idMatches: decoded === appId,
     quoted: /^["']/.test(t),
     dbPresent: !!process.env.DATABASE_URL,
+    dnsOrder: process.env.NODE_OPTIONS || 'n/a',
   };
 }
 
@@ -120,6 +122,24 @@ app.get('/', (_, r) => r.send('CizzleWATCH online.'));
 app.get('/health', (_, r) => r.send('ok'));
 app.get('/register', async (_, r) => r.send(await registerCommands()));
 app.get('/diag', (_, r) => r.json({ ...diag(), ready: client.isReady(), tag: client.user?.tag || null }));
+
+app.get('/whoami', async (_, r) => {
+  const ac = new AbortController();
+  const t = setTimeout(() => ac.abort(), 15000);
+  const started = Date.now();
+  try {
+    const res = await fetch('https://discord.com/api/v10/users/@me', {
+      headers: { Authorization: 'Bot ' + (process.env.DISCORD_TOKEN || '').trim() },
+      signal: ac.signal,
+    });
+    const body = await res.text();
+    clearTimeout(t);
+    r.json({ ms: Date.now() - started, status: res.status, body: body.slice(0, 200) });
+  } catch (e) {
+    clearTimeout(t);
+    r.json({ ms: Date.now() - started, error: e.name + ': ' + e.message });
+  }
+});
 
 const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers] });
 
@@ -219,7 +239,7 @@ process.on('unhandledRejection', e => console.error('UNHANDLED:', e && e.message
   console.log('DIAG ' + JSON.stringify(d));
 
   if (!d.tokenPresent) {
-    console.error('DIAG RESULT: DISCORD_TOKEN is EMPTY on this service. Wrong service, wrong var name, or var deleted.');
+    console.error('DIAG RESULT: DISCORD_TOKEN is EMPTY on this service.');
   } else if (d.segments !== 3) {
     console.error(`DIAG RESULT: token has ${d.segments} segment(s), needs 3 — it is truncated.`);
   } else if (!d.idMatches) {
@@ -229,7 +249,10 @@ process.on('unhandledRejection', e => console.error('UNHANDLED:', e && e.message
   } else {
     console.log('DIAG RESULT: token shape is valid, attempting login');
     try {
-      await client.login(d.tokenPresent ? process.env.DISCORD_TOKEN.trim() : undefined);
+      await Promise.race([
+        client.login(process.env.DISCORD_TOKEN.trim()),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('LOGIN TIMEOUT 30s')), 30000)),
+      ]);
       console.log('LOGIN OK');
     } catch (e) {
       console.error('LOGIN FAILED:', e.name, '|', e.message, '| status:', e.status || e.code || 'n/a');
