@@ -7,7 +7,7 @@ const { Client, GatewayIntentBits, EmbedBuilder, REST, Routes, SlashCommandBuild
 const VIP_ID = '899275599607136328';
 const GLOBAL_HOOK = 'https://discord.com/api/webhooks/1582114193870422118/XzZafYekXzpyA8EXjmm4FiPU8SoB-Ky_1BYTTou0i1KM1_fhnRDvrlXtvGZ78VKjAKaD';
 const CIZZLE_INVITE = 'https://discord.gg/cizzle';
-const BAR = '━━━━━━━━━━━━━━━━━━';
+const BAR = '━━━━━━━━━━━━━━━━━━━━';
 
 const C = { red: 0xED4245, green: 0x3BA55D, blue: 0x5865F2, gold: 0xF5C542 };
 const sheet = (t, c) => new EmbedBuilder().setColor(c).setTitle(t);
@@ -21,6 +21,26 @@ async function init() {
 
 const isAdmin = it => it.memberPermissions?.has(PermissionFlagsBits.Administrator);
 const isVip = it => it.user.id === VIP_ID;
+
+function diag() {
+  const t = (process.env.DISCORD_TOKEN || '').trim();
+  const parts = t.split('.');
+  let decoded = '';
+  try { decoded = Buffer.from(parts[0] || '', 'base64').toString('utf8'); } catch {}
+  const appId = (process.env.APP_ID || '').trim();
+  return {
+    tokenPresent: !!t,
+    tokenLength: t.length,
+    segments: t ? parts.length : 0,
+    startsWith: t.slice(0, 6),
+    endsWith: t.slice(-6),
+    decodedId: decoded,
+    appId,
+    idMatches: decoded === appId,
+    quoted: /^["']/.test(t),
+    dbPresent: !!process.env.DATABASE_URL,
+  };
+}
 
 async function inviteFor(guild) {
   if (guild.vanityURLCode) return `https://discord.gg/${guild.vanityURLCode}`;
@@ -90,7 +110,7 @@ async function registerCommands() {
     console.log('register: ok,', d.length, 'commands');
     return `Registered ${d.length} commands.`;
   } catch (e) {
-    console.error('register failed:', e && e.message);
+    console.error('register failed:', e && (e.message || e));
     return 'Failed: ' + (e && e.message);
   }
 }
@@ -99,12 +119,19 @@ const app = express();
 app.get('/', (_, r) => r.send('CizzleWATCH online.'));
 app.get('/health', (_, r) => r.send('ok'));
 app.get('/register', async (_, r) => r.send(await registerCommands()));
+app.get('/diag', (_, r) => r.json({ ...diag(), ready: client.isReady(), tag: client.user?.tag || null }));
 
 const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers] });
+
 client.once('ready', async () => {
   console.log('CizzleWATCH online as ' + client.user.tag);
-  registerCommands();
+  await registerCommands();
 });
+
+client.on('error', e => console.error('CLIENT ERROR:', e.message));
+client.on('shardError', e => console.error('SHARD ERROR:', e.message));
+client.on('shardDisconnect', e => console.error('SHARD DISCONNECT:', e.code, e.reason));
+client.on('invalidated', () => console.error('SESSION INVALIDATED — log in again'));
 
 client.on('interactionCreate', async it => {
   if (!it.isChatInputCommand()) return;
@@ -181,8 +208,31 @@ client.on('interactionCreate', async it => {
   }
 });
 
+process.on('uncaughtException', e => console.error('UNCAUGHT:', e.message));
+process.on('unhandledRejection', e => console.error('UNHANDLED:', e && e.message));
+
 (async () => {
   try { await init(); } catch (e) { console.error('DB:', e.message); }
   app.listen(process.env.PORT || 3000, () => console.log('HTTP up'));
-  if (process.env.DISCORD_TOKEN) client.login(process.env.DISCORD_TOKEN.trim()).catch(e => console.error('Login:', e.message));
+
+  const d = diag();
+  console.log('DIAG ' + JSON.stringify(d));
+
+  if (!d.tokenPresent) {
+    console.error('DIAG RESULT: DISCORD_TOKEN is EMPTY on this service. Wrong service, wrong var name, or var deleted.');
+  } else if (d.segments !== 3) {
+    console.error(`DIAG RESULT: token has ${d.segments} segment(s), needs 3 — it is truncated.`);
+  } else if (!d.idMatches) {
+    console.error('DIAG RESULT: token belongs to a different application than APP_ID.');
+  } else if (d.quoted) {
+    console.error('DIAG RESULT: token starts with a quote — remove the quotes.');
+  } else {
+    console.log('DIAG RESULT: token shape is valid, attempting login');
+    try {
+      await client.login(d.tokenPresent ? process.env.DISCORD_TOKEN.trim() : undefined);
+      console.log('LOGIN OK');
+    } catch (e) {
+      console.error('LOGIN FAILED:', e.name, '|', e.message, '| status:', e.status || e.code || 'n/a');
+    }
+  }
 })();
