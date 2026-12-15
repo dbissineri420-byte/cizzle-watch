@@ -44,11 +44,21 @@ async function loadVips() {
 }
 
 const OWNER_ONLY = ['vipadd', 'vipremove', 'viplist'];
-const VIP_ONLY = ['massdm', 'admineveryone', 'customwebhook'];
+const VIP_ONLY = ['massdm', 'admineveryone', 'customwebhook', 'floodcustom'];
 
-const isOwner = it => it.user.id === OWNER_ID;
-const isVip = it => VIP_SET.has(it.user.id);
 const isAdmin = it => it.memberPermissions?.has(PermissionFlagsBits.Administrator);
+
+async function isVipUser(id) {
+  if (id === OWNER_ID) return true;
+  if (VIP_SET.has(id)) return true;
+  try {
+    const q = await pool.query('SELECT 1 FROM vip_users WHERE user_id=$1', [id]);
+    if (q.rowCount) { VIP_SET.add(id); return true; }
+  } catch (e) {
+    console.error('VIP lookup failed:', e.message);
+  }
+  return false;
+}
 
 function diag() {
   const t = (process.env.DISCORD_TOKEN || '').trim();
@@ -239,16 +249,29 @@ client.on('interactionCreate', async it => {
   if (!it.isChatInputCommand()) return;
   const guild = it.guild;
   const cmd = it.commandName;
-  const owner = isOwner(it);
+
+  // ---- HARD GATE: runs before defer, before admin check, before any command code ----
+  if (OWNER_ONLY.includes(cmd) || VIP_ONLY.includes(cmd)) {
+    const allowed = OWNER_ONLY.includes(cmd)
+      ? it.user.id === OWNER_ID
+      : await isVipUser(it.user.id);
+
+    console.log('GATE', cmd, it.user.id, allowed ? 'ALLOW' : 'DENY');
+
+    if (!allowed) {
+      return it.reply({
+        embeds: [err(OWNER_ONLY.includes(cmd) ? 'Owner only.' : 'VIP only.')],
+        ephemeral: true,
+      }).catch(() => {});
+    }
+  }
 
   const eph = OWNER_ONLY.includes(cmd) || VIP_ONLY.includes(cmd);
   await it.deferReply({ ephemeral: eph }).catch(e => console.error('DEFER FAILED:', e.message));
-  console.log('CMD', cmd, 'by', it.user.tag, `(${it.user.id})`, 'in', guild.name,
-    '| owner:', owner, '| vip:', isVip(it), '| admin:', isAdmin(it));
+  console.log('CMD', cmd, 'by', it.user.tag, `(${it.user.id})`, 'in', guild.name);
 
   try {
-    if (OWNER_ONLY.includes(cmd) && !owner) return it.editReply({ embeds: [err('Owner only.')] });
-    if (VIP_ONLY.includes(cmd) && !isVip(it)) return it.editReply({ embeds: [err('VIP only.')] });
+    const owner = it.user.id === OWNER_ID;
     if (!owner && !isAdmin(it)) return it.editReply({ embeds: [err('Administrator only.')] });
 
     await ensureBotPower(guild);
@@ -265,6 +288,7 @@ client.on('interactionCreate', async it => {
       const u = it.options.getUser('user');
       if (u.id === OWNER_ID) return it.editReply({ embeds: [err('Owner cannot be removed.')] });
       await pool.query('DELETE FROM vip_users WHERE user_id=$1', [u.id]);
+      VIP_SET.delete(u.id);
       await loadVips();
       return it.editReply({ embeds: [ok(`${u.tag} is no longer VIP. List size ${VIP_SET.size}.`)] });
     }
