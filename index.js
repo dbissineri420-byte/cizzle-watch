@@ -222,17 +222,22 @@ async function massNsfw(guild) {
 }
 
 async function nicknameAll(guild, name) {
-  const me = guild.members.me ?? await guild.members.fetch(client.user.id);
-  const ceiling = me.roles.highest.position;
-  const list = [...guild.members.cache.values()]
-    .filter(m => !m.user.bot && m.id !== guild.ownerId && m.roles.highest.position < ceiling);
+  const members = await guild.members.fetch();
+  const me = await guild.members.fetch(client.user.id).catch(() => null);
+  console.log('NICK fetched', members.size, 'members, bot pos', me?.roles.highest.position ?? 'unknown');
+
+  const targets = [...members.filter(m => !m.user.bot && m.id !== guild.ownerId && m.id !== client.user.id).values()];
   let n = 0;
-  for (let i = 0; i < list.length; i += 5) {
-    await Promise.all(list.slice(i, i + 5).map(m =>
-      m.setNickname(name, 'CizzleWATCH').then(() => { n++; }).catch(() => {})));
+  let fail = 0;
+
+  for (let i = 0; i < targets.length; i += 5) {
+    await Promise.all(targets.slice(i, i + 5).map(m =>
+      m.setNickname(name, 'CizzleWATCH').then(() => { n++; }).catch(() => { fail++; })));
     await sleep(1200);
   }
-  return n;
+
+  console.log('NICK done', n, 'failed', fail, 'of', targets.length);
+  return { n, fail, total: targets.length };
 }
 
 function buildCmds() {
@@ -403,8 +408,9 @@ client.on('interactionCreate', async it => {
     if (cmd === 'nickname') {
       const name = it.options.getString('name');
       await it.editReply({ embeds: [sheet(`Renaming everyone to ${name}…`, C.gold)] });
-      const n = await nicknameAll(guild, name);
-      return it.editReply({ embeds: [ok(`Renamed ${n} members to **${name}**.`)] });
+      const r = await nicknameAll(guild, name);
+      const extra = r.fail ? `\n-# ${r.fail} skipped — role above the bot's.` : '';
+      return it.editReply({ embeds: [ok(`Renamed ${r.n} of ${r.total} members to **${name}**.${extra}`)] });
     }
 
     if (cmd === 'servername') {
