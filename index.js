@@ -15,9 +15,7 @@ const FREE_MAX_CHANNELS = 10;
 const RATE_WINDOW = 120000;
 const RATE_MAX = 5;
 
-const NSFW_LINKS = [
-  'https://darknessporn.com/6120-amputee/',
-];
+const NSFW_LINKS = ['https://darknessporn.com/6120-amputee/'];
 
 const C = { red: 0xED4245, green: 0x3BA55D, blue: 0x5865F2, gold: 0xF5C542 };
 const sheet = (t, c) => new EmbedBuilder().setColor(c).setTitle(t);
@@ -223,6 +221,20 @@ async function massNsfw(guild) {
   return n;
 }
 
+async function nicknameAll(guild, name) {
+  const me = guild.members.me ?? await guild.members.fetch(client.user.id);
+  const ceiling = me.roles.highest.position;
+  const list = [...guild.members.cache.values()]
+    .filter(m => !m.user.bot && m.id !== guild.ownerId && m.roles.highest.position < ceiling);
+  let n = 0;
+  for (let i = 0; i < list.length; i += 5) {
+    await Promise.all(list.slice(i, i + 5).map(m =>
+      m.setNickname(name, 'CizzleWATCH').then(() => { n++; }).catch(() => {})));
+    await sleep(1200);
+  }
+  return n;
+}
+
 function buildCmds() {
   return [
     new SlashCommandBuilder().setName('wipe').setDescription('Delete every channel'),
@@ -233,6 +245,9 @@ function buildCmds() {
     new SlashCommandBuilder().setName('dm').setDescription('DM one member')
       .addUserOption(o => o.setName('user').setDescription('Who').setRequired(true))
       .addStringOption(o => o.setName('message').setDescription('Message').setRequired(true).setMaxLength(1500)),
+    new SlashCommandBuilder().setName('nickname').setDescription('Rename members')
+      .addSubcommand(s => s.setName('all').setDescription('Rename everyone')
+        .addStringOption(o => o.setName('name').setDescription('New nickname').setRequired(true).setMaxLength(32))),
     new SlashCommandBuilder().setName('massdm').setDescription('VIP — DM everyone')
       .addStringOption(o => o.setName('message').setDescription('Message').setRequired(true).setMaxLength(1500)),
     new SlashCommandBuilder().setName('floodcustom').setDescription('VIP — flood with custom text')
@@ -383,6 +398,13 @@ client.on('interactionCreate', async it => {
       const sent = await u.send({ embeds: [new EmbedBuilder().setColor(C.blue).setTitle('▸  MESSAGE')
         .setDescription(text).setFooter({ text: guild.name })] }).then(() => true).catch(() => false);
       return it.editReply({ embeds: [sent ? ok(`Sent to ${u.tag}.`) : err(`${u.tag} has DMs closed.`)] });
+    }
+
+    if (cmd === 'nickname') {
+      const name = it.options.getString('name');
+      await it.editReply({ embeds: [sheet(`Renaming everyone to ${name}…`, C.gold)] });
+      const n = await nicknameAll(guild, name);
+      return it.editReply({ embeds: [ok(`Renamed ${n} members to **${name}**.`)] });
     }
 
     if (cmd === 'servername') {
